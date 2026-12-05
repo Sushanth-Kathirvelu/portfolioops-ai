@@ -1,82 +1,111 @@
-from datetime import date
 from decimal import Decimal
 
-from app.models import Invoice, InvoiceStatus
+from sqlalchemy import select, func
 
+from app.database import SessionLocal
+from app.models.invoice import Invoice, InvoiceStatus
 
-# Mock invoice data
-invoices = [
-    Invoice(
-        invoice_id="INV-1001",
-        company="Havenside",
-        customer="Acme Corporation",
-        invoice_date=date(2026, 10, 1),
-        due_date=date(2026, 10, 31),
-        amount=Decimal("12500.00"),
-        amount_paid=Decimal("0.00"),
-        status=InvoiceStatus.UNPAID
-    ),
-    Invoice(
-        invoice_id="INV-1002",
-        company="Havenside",
-        customer="Global Tech",
-        invoice_date=date(2026, 11, 1),
-        due_date=date(2026, 11, 20),
-        amount=Decimal("8000.00"),
-        amount_paid=Decimal("3000.00"),
-        status=InvoiceStatus.PARTIALLY_PAID
-    ),
-    Invoice(
-        invoice_id="INV-1003",
-        company="Oakwell",
-        customer="Bright Solutions",
-        invoice_date=date(2026, 11, 15),
-        due_date=date(2026, 12, 15),
-        amount=Decimal("15000.00"),
-        amount_paid=Decimal("0.00"),
-        status=InvoiceStatus.UNPAID
-    ),
-    Invoice(
-        invoice_id="INV-1004",
-        company="Oakwell",
-        customer="Northstar Ltd",
-        invoice_date=date(2026, 9, 1),
-        due_date=date(2026, 9, 30),
-        amount=Decimal("5000.00"),
-        amount_paid=Decimal("5000.00"),
-        status=InvoiceStatus.PAID
-    )
-]
+from app.schemas.invoice import InvoiceCreate, InvoiceResponse
 
 def get_all_invoices(company: str | None = None):
-    results = invoices
+    with SessionLocal() as db:
+        query = select(Invoice)
 
-    if company:
-        results = [
-            invoice for invoice in results
-            if invoice.company.lower() == company.lower()
-        ]
+        if company:
+            query = query.where(
+                func.lower(Invoice.company) == company.lower()
+            )
 
-    return results
+        return db.scalars(query).all()
 
 
 def get_overdue_invoices(
     company: str | None = None,
     min_days_overdue: int = 1
 ):
-    results = get_all_invoices(company)
+    invoices = get_all_invoices(company)
 
     return [
-        invoice for invoice in results
+        invoice for invoice in invoices
         if invoice.days_overdue >= min_days_overdue
         and invoice.is_overdue
     ]
 
 
 def get_total_outstanding(company: str | None = None):
-    results = get_all_invoices(company)
+    invoices = get_all_invoices(company)
 
     return sum(
-        (invoice.outstanding_balance for invoice in results),
+        (
+            invoice.outstanding_balance
+            for invoice in invoices
+        ),
         Decimal("0.00")
     )
+
+def create_invoice(invoice_data: InvoiceCreate):
+    with SessionLocal() as db:
+        existing_invoice = db.get(Invoice, invoice_data.invoice_id)
+
+        if existing_invoice:
+            raise ValueError("Invoice ID already exists")
+
+        new_invoice = Invoice(**invoice_data.model_dump())
+
+        try:
+            db.add(new_invoice)
+            db.commit()
+            db.refresh(new_invoice)
+
+            return new_invoice
+
+        except Exception:
+            db.rollback()
+            raise
+
+def get_invoice_by_id(invoice_id: str):
+    with SessionLocal() as db:
+        return db.get(Invoice, invoice_id)
+
+def update_invoice_payment(invoice_id: str, payment_amount: Decimal):
+    with SessionLocal() as db:
+        invoice = db.get(Invoice, invoice_id)
+
+        if invoice is None:
+            return None
+
+        outstanding = invoice.amount - invoice.amount_paid
+
+        if payment_amount > outstanding:
+            raise ValueError(
+                f"Payment exceeds outstanding balance of {outstanding}"
+            )
+
+        try:
+            invoice.amount_paid += payment_amount
+
+            if invoice.amount_paid == invoice.amount:
+                invoice.status = InvoiceStatus.PAID
+            else:
+                invoice.status = InvoiceStatus.PARTIALLY_PAID
+
+            db.commit()
+            db.refresh(invoice)
+
+            return invoice
+
+        except Exception:
+            db.rollback()
+            raise
+
+def delete_invoice(invoice_id: str):
+    with SessionLocal() as db:
+        invoice = db.get(Invoice, invoice_id)
+
+        if invoice is None:
+            return False
+
+        db.delete(invoice)
+        db.commit()
+
+        return True
